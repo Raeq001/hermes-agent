@@ -102,6 +102,65 @@ def _cua_driver_install_ready() -> bool:
             or not _cua_autostart_opt_in())
 
 
+def _install_macos_cua_driver_app(app: str) -> str:
+    """Install *app* at ``/Applications/CuaDriver.app`` and return the installed path.
+
+    PM keeps cua-driver under ``~/.hermes/tools/<pkg>/CuaDriver.app``, but that is not where the driver's
+    own architecture looks: ``mcp`` falls back to launching ``/Applications/CuaDriver.app`` whenever its
+    process carries no TCC grants (always true for the tools-dir copy — grants attach to the canonical
+    path), and ``permissions status`` reports "isn't installed in Applications" without it. A tools-only
+    install therefore dies at session setup with "cua-driver session setup failed ... TaskGroup".
+
+    Idempotent: a bundle already at the destination with the same version and designated requirement is
+    left untouched. Failures raise RuntimeError and leave the previously installed bundle in place.
+    """
+    dest = "/Applications/CuaDriver.app"
+    if os.path.realpath(app) == os.path.realpath(dest):
+        return dest
+    if not os.access("/Applications", os.W_OK):
+        raise RuntimeError("/Applications is not writable; CuaDriver.app cannot be installed there")
+    codesign = shutil.which("codesign") or "codesign"
+
+    def _plist(path: str, key: str) -> str:
+        proc = _run_text(["/usr/libexec/PlistBuddy", "-c", f"Print :{key}",
+                          os.path.join(path, "Contents", "Info.plist")], timeout=10)
+        return (proc.stdout or "").strip() if proc.returncode == 0 else ""
+
+    def _requirement(path: str) -> str:
+        proc = _run_text([codesign, "-d", "-r-", path], timeout=15)
+        return next((line.strip() for line in (proc.stderr or "").splitlines()
+                     if line.strip().startswith("designated")), "")
+
+    source_requirement = _requirement(app)
+    source_version = _plist(app, "CFBundleShortVersionString")
+    if (os.path.isdir(dest) and source_version and source_requirement
+            and _plist(dest, "CFBundleShortVersionString") == source_version
+            and _requirement(dest) == source_requirement):
+        return dest  # already current — do not disturb an installed (and TCC-granted) bundle
+    staging, backup = f"{dest}.hermes-staging", f"{dest}.hermes-backup"
+    for path in (staging, backup):
+        shutil.rmtree(path, ignore_errors=True)
+    copied = _run_text(["/usr/bin/ditto", app, staging], timeout=600)
+    if copied.returncode:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise RuntimeError(f"ditto failed ({(copied.stderr or '').strip() or 'no output'})")
+    verified = _run_text([codesign, "--verify", "--deep", "--strict", staging], timeout=120)
+    if verified.returncode or _requirement(staging) != source_requirement:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise RuntimeError("the installed bundle did not preserve its signing identity")
+    try:
+        if os.path.isdir(dest):
+            shutil.move(dest, backup)  # keep the old bundle until the swap succeeds
+        shutil.move(staging, dest)
+    except OSError:
+        if not os.path.isdir(dest) and os.path.isdir(backup):
+            shutil.move(backup, dest)
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    shutil.rmtree(backup, ignore_errors=True)
+    return dest
+
+
 def install_cua_driver(upgrade: bool = False, show_installer_progress: bool = True) -> bool:
     """Prepare the PM pin and host setup for an explicit install/upgrade command.
 
@@ -149,6 +208,7 @@ def install_cua_driver(upgrade: bool = False, show_installer_progress: bool = Tr
                          "    The PM cua-driver package must include its signed macOS app bundle.")
         try:
             _validate_cua_driver_app_signature(app)
+            app = _install_macos_cua_driver_app(app)
             result = _run_text([
                 "/System/Library/Frameworks/CoreServices.framework/Frameworks/"
                 "LaunchServices.framework/Support/lsregister", "-f", app], timeout=15)

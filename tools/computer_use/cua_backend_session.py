@@ -401,9 +401,14 @@ class _CuaDriverSession:
     def _is_closed_session_error(exc: Exception) -> bool:
         """True for MCP/stdio failures that are recoverable by reconnecting."""
         name, module = exc.__class__.__name__, getattr(exc.__class__, "__module__", "")
-        return (name in {"ClosedResourceError", "BrokenResourceError", "EndOfStream"}
+        if (name in {"ClosedResourceError", "BrokenResourceError", "EndOfStream"}
                 or (module.startswith("anyio") and "Resource" in name)
-                or isinstance(exc, (BrokenPipeError, EOFError)))
+                or isinstance(exc, (BrokenPipeError, EOFError))):
+            return True
+        # A dead stdio transport arrives as the MCP SDK's MCPError(CONNECTION_CLOSED, "Connection closed")
+        # rather than an anyio resource error. Without this the cached backend keeps a corpse: every later
+        # call fails "Connection closed" until the whole Hermes process restarts.
+        return name == "MCPError" and str(exc).strip() == "Connection closed"
 
     @staticmethod
     def _is_transient_daemon_error(exc: Exception) -> bool:
